@@ -7,6 +7,8 @@ use ndarray::{Array2, ArrayView2};
 use safetensors::{Dtype, SafeTensors, tensor::TensorView};
 use std::{collections::HashMap, fs, path::Path};
 
+type TensorEntries<'a> = Vec<(String, TensorView<'a>)>;
+
 #[derive(Debug, Clone)]
 pub struct NeuralNetwork {
     layers: Vec<Layer>,
@@ -285,8 +287,10 @@ impl NeuralNetwork {
         Some(ConfusionMatrix { matrix, labels })
     }
 
-    /// Saves the neural network to a file in safetensors format
-    pub fn save_to_file(&self, path: &str) -> Result<(), Box<dyn std::error::Error>> {
+    /// Builds the safetensors tensor views and metadata for serialization
+    fn to_tensors_and_metadata(
+        &self,
+    ) -> Result<(TensorEntries<'_>, HashMap<String, String>), Box<dyn std::error::Error>> {
         let mut tensors = Vec::with_capacity(self.layers.len() * 2); // Each layer has also a bias
         for (idx, layer) in self.layers.iter().enumerate() {
             tensors.push((
@@ -318,16 +322,27 @@ impl NeuralNetwork {
         }
 
         let metadata: HashMap<String, String> = self.options.clone().into();
+        Ok((tensors, metadata))
+    }
+
+    /// Serializes the neural network to bytes in safetensors format
+    pub fn to_bytes(&self) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+        let (tensors, metadata) = self.to_tensors_and_metadata()?;
+        let bytes = safetensors::serialize(tensors, Some(metadata))?;
+        Ok(bytes)
+    }
+
+    /// Saves the neural network to a file in safetensors format
+    pub fn save_to_file(&self, path: &str) -> Result<(), Box<dyn std::error::Error>> {
+        let (tensors, metadata) = self.to_tensors_and_metadata()?;
         safetensors::serialize_to_file(tensors, Some(metadata), Path::new(path))?;
 
         Ok(())
     }
 
-    /// Loads a neural network from a file in safetensors format
-    pub fn from_file(path: &str) -> Result<Self, Box<dyn std::error::Error>> {
-        let buffer = fs::read(path)?;
-
-        let tensors = SafeTensors::deserialize(&buffer)?;
+    /// Deserializes a neural network from bytes in safetensors format
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, Box<dyn std::error::Error>> {
+        let tensors = SafeTensors::deserialize(bytes)?;
 
         let mut layers: Vec<Layer> = Vec::new();
         let mut idx = 0;
@@ -362,7 +377,7 @@ impl NeuralNetwork {
             return Err("No layers found in file".into());
         }
 
-        let metadata = SafeTensors::read_metadata(&buffer)?.1;
+        let metadata = SafeTensors::read_metadata(bytes)?.1;
         let options = metadata
             .metadata()
             .as_ref()
@@ -370,6 +385,12 @@ impl NeuralNetwork {
             .into();
 
         Ok(NeuralNetwork { layers, options })
+    }
+
+    /// Loads a neural network from a file in safetensors format
+    pub fn from_file(path: &str) -> Result<Self, Box<dyn std::error::Error>> {
+        let buffer = fs::read(path)?;
+        Self::from_bytes(&buffer)
     }
 
     /// Converts a SafeTensors TensorView into an owned 2D ndarray
@@ -604,5 +625,32 @@ mod test {
 
         let output = nn.label_to_output("bird", 1.0);
         assert_eq!(output, None);
+    }
+
+    #[test]
+    fn test_to_bytes_and_from_bytes() {
+        let options = NeuralNetworkOptions {
+            learning_rate: 0.15,
+            labels: Some(vec!["cat".to_string(), "dog".to_string()]),
+        };
+        let nn = NeuralNetwork::new(2, &[3, 4], 2, options);
+        let bytes = nn.to_bytes().expect("Failed to serialize to bytes");
+
+        let loaded = NeuralNetwork::from_bytes(&bytes).expect("Failed to deserialize from bytes");
+        assert_eq!(nn.shape(), loaded.shape());
+        assert_eq!(nn.weights(0), loaded.weights(0));
+        assert_eq!(nn.weights(1), loaded.weights(1));
+        assert_eq!(nn.weights(2), loaded.weights(2));
+        assert_eq!(nn.options.learning_rate, loaded.options.learning_rate);
+        assert_eq!(nn.options.labels, loaded.options.labels);
+
+        let input = [0.4, -0.7];
+        assert_eq!(nn.feed_forward(&input), loaded.feed_forward(&input));
+    }
+
+    #[test]
+    fn test_from_bytes_invalid() {
+        assert!(NeuralNetwork::from_bytes(&[]).is_err());
+        assert!(NeuralNetwork::from_bytes(b"not valid safetensors").is_err());
     }
 }
